@@ -91,7 +91,12 @@ impl Store {
             .get_json(&file)
             .await?
             .ok_or_else(|| RemoteError::Disk(YaError::NotFound(file.clone())))?;
-        Self::check_schema(&file, manifest.schema)?;
+        if manifest.schema > crate::model::BUILD_SCHEMA {
+            return Err(RemoteError::Invalid {
+                file,
+                msg: "обнови лаунчер для этого формата сборки".into(),
+            });
+        }
         validate_manifest(&manifest).map_err(|msg| RemoteError::Invalid { file, msg })?;
         Ok(manifest)
     }
@@ -192,12 +197,40 @@ impl CachedStore {
 
 /// Всё, что лаунчер потом запишет на диск игрока, должно пройти эту проверку.
 pub fn validate_manifest(m: &BuildManifest) -> std::result::Result<(), String> {
+    use std::collections::{HashMap, HashSet};
+    if m.schema > crate::model::BUILD_SCHEMA || (m.schema < 2 && !m.bundles.is_empty()) {
+        return Err("неподдерживаемый формат сборки".into());
+    }
+    let sizes: HashMap<_, _> = m.files.iter().map(|f| (&f.sha1, f.size)).collect();
+    let mut members = HashSet::new();
+    let mut archives = HashSet::new();
+    for b in &m.bundles {
+        if !paths::is_sha1(&b.object.sha1)
+            || !archives.insert(&b.object.sha1)
+            || b.members.is_empty()
+            || b.members.len() > 1024
+            || b.object.size > 20 * 1024 * 1024
+        {
+            return Err("неверный архив сборки".into());
+        }
+        let mut total = 0;
+        for h in &b.members {
+            let size = *sizes.get(h).ok_or("неизвестный файл в архиве")?;
+            if !members.insert(h) || size > 256 * 1024 {
+                return Err("неверный элемент архива".into());
+            }
+            total += size;
+        }
+        if total > 16 * 1024 * 1024 {
+            return Err("слишком большой архив".into());
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     for f in &m.files {
         if !paths::is_safe_rel_path(&f.path) {
             return Err(format!("небезопасный путь «{}»", f.path));
         }
-        if !paths::is_sha1(&f.sha1) {
+        if !paths::is_sha1(&f.sha1) || sizes.get(&f.sha1) != Some(&f.size) {
             return Err(format!("неверный sha1 у «{}»", f.path));
         }
         if m.group(&f.group).is_none() {

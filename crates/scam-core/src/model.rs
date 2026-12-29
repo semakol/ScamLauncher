@@ -8,6 +8,13 @@ use std::str::FromStr;
 
 /// Версия формата. Лаунчер отказывается читать файлы с большей версией.
 pub const SCHEMA: u32 = 1;
+pub const BUILD_SCHEMA: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bundle {
+    pub object: ObjectRef,
+    pub members: Vec<String>,
+}
 
 /// Корневой каталог сборок.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,9 +191,20 @@ pub struct BuildManifest {
     pub changelog: Option<String>,
     pub groups: Vec<Group>,
     pub files: Vec<FileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<Bundle>,
 }
 
 impl BuildManifest {
+    pub fn stored_hashes(&self) -> impl Iterator<Item = &str> {
+        let packed: std::collections::HashSet<_> =
+            self.bundles.iter().flat_map(|b| b.members.iter()).collect();
+        self.files
+            .iter()
+            .filter(move |f| !packed.contains(&f.sha1))
+            .map(|f| f.sha1.as_str())
+            .chain(self.bundles.iter().map(|b| b.object.sha1.as_str()))
+    }
     pub fn group(&self, id: &str) -> Option<&Group> {
         self.groups.iter().find(|g| g.id == id)
     }

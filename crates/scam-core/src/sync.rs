@@ -487,6 +487,27 @@ fn place(instance: &Path, tmp: &Path, dests: &[String]) -> Result<()> {
     Ok(())
 }
 
+// ZIP names are never interpreted as filesystem paths. Verify the whole selection before placement.
+fn unpack(path: &Path, needed: &[(String, (u64, Vec<String>))]) -> Result<Vec<Vec<u8>>> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
+    needed
+        .iter()
+        .map(|(hash, (size, _))| {
+            let entry = zip.by_name(hash)?;
+            if entry.size() != *size || !entry.is_file() {
+                bail!("неверный размер элемента {hash}");
+            }
+            let mut bytes = Vec::new();
+            entry.take(size + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != *size || crate::hash::sha1_bytes(&bytes) != *hash {
+                bail!("повреждён файл {hash} в архиве");
+            }
+            Ok(bytes)
+        })
+        .collect()
+}
+
 /// Приводит папку игры к сборке.
 pub async fn sync(
     instance: &Path,
@@ -519,7 +540,20 @@ pub async fn sync(
 
     if !downloads.is_empty() {
         progress(SyncProgress::Stage("Загрузка файлов сборки".into()));
-        let total: u64 = downloads.values().map(|(s, _)| *s).sum();
+        let mut downloads = downloads;
+        let mut bundles = Vec::new();
+        for b in &manifest.bundles {
+            let needed: Vec<_> = b
+                .members
+                .iter()
+                .filter_map(|h| downloads.remove(h).map(|d| (h.clone(), d)))
+                .collect();
+            if !needed.is_empty() {
+                bundles.push((&b.object, needed));
+            }
+        }
+        let total = downloads.values().map(|(s, _)| *s).sum::<u64>()
+            + bundles.iter().map(|(o, _)| o.size).sum::<u64>();
         let done = AtomicU64::new(0);
         let on_chunk = |n: u64| {
             let d = done.fetch_add(n, Ordering::Relaxed) + n;
@@ -531,7 +565,26 @@ pub async fn sync(
         progress(SyncProgress::Bytes { done: 0, total });
         let tmp_dir = instance.join(STATE_DIR).join("tmp");
         std::fs::create_dir_all(&tmp_dir)?;
-        let placed: Vec<(String, Vec<String>)> = stream::iter(downloads)
+        let mut extracted = Vec::new();
+        for (object, needed) in bundles {
+            let tmp = tmp_dir.join(format!("{}.zip", object.sha1));
+            let got = source.fetch(&object.sha1, &tmp, &on_chunk).await?;
+            if got != object.sha1 || std::fs::metadata(&tmp)?.len() != object.size {
+                let _ = std::fs::remove_file(&tmp);
+                bail!("повреждён архив {}", object.sha1);
+            }
+            let result = unpack(&tmp, &needed);
+            let _ = std::fs::remove_file(&tmp);
+            let data = result?;
+            for ((hash, (_, dests)), bytes) in needed.into_iter().zip(data) {
+                let file = tmp_dir.join(format!("{hash}.part"));
+                std::fs::write(&file, bytes)?;
+                place(instance, &file, &dests)?;
+                std::fs::remove_file(file)?;
+                extracted.push((hash, dests));
+            }
+        }
+        let mut placed: Vec<(String, Vec<String>)> = stream::iter(downloads)
             .map(|(sha1, (_size, dests))| {
                 let (tmp_dir, on_chunk) = (&tmp_dir, &on_chunk);
                 async move {
@@ -550,6 +603,7 @@ pub async fn sync(
             .try_collect()
             .await?;
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        placed.extend(extracted);
         for (sha1, dests) in &placed {
             for rel in dests {
                 record_hash(instance, rel, sha1, &mut new_hashes);
@@ -708,6 +762,7 @@ mod tests {
         fn manifest(&self) -> BuildManifest {
             BuildManifest {
                 schema: SCHEMA,
+                bundles: vec![],
                 pack: "p".into(),
                 name: "P".into(),
                 build: self.build,
@@ -741,6 +796,60 @@ mod tests {
                     .collect(),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bundled_sync() {
+        use std::io::{Cursor, Write};
+        let pack = Pack::new()
+            .file("shaderpacks/a", "shaders", b"one")
+            .file("shaderpacks/b", "shaders", b"two")
+            .file("shaderpacks/c", "shaders", b"one")
+            .file("options.txt", "controls", b"prefs");
+        let mut m = pack.manifest();
+        let mut src = pack.source();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut members = vec![];
+        for f in &m.files[..2] {
+            zip.start_file(&f.sha1, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&src.objects.remove(&f.sha1).unwrap())
+                .unwrap();
+            members.push(f.sha1.clone());
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let sha1 = crate::hash::sha1_bytes(&bytes);
+        m.schema = 2;
+        m.bundles.push(crate::model::Bundle {
+            object: crate::model::ObjectRef {
+                sha1: sha1.clone(),
+                size: bytes.len() as u64,
+            },
+            members,
+        });
+        src.objects.insert(sha1, bytes);
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        sync(d, &m, &src, &SyncOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(src.fetched.lock().unwrap().len(), 2);
+        assert_eq!(std::fs::read(d.join("shaderpacks/c")).unwrap(), b"one");
+        std::fs::write(d.join("shaderpacks/b"), b"user").unwrap();
+        sync(d, &m, &src, &SyncOptions::default(), &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(src.fetched.lock().unwrap().len(), 2);
+        assert_eq!(std::fs::read(d.join("shaderpacks/b")).unwrap(), b"user");
+        let opts = SyncOptions {
+            reinstall: vec!["shaders".into()],
+            verify: true,
+        };
+        sync(d, &m, &src, &opts, &|_| {}).await.unwrap();
+        assert_eq!(std::fs::read(d.join("shaderpacks/b")).unwrap(), b"two");
+        assert_eq!(src.fetched.lock().unwrap().len(), 3);
+        m.bundles[0].members.push("../outside".into());
+        assert!(crate::remote::validate_manifest(&m).is_err());
     }
 
     async fn run(dir: &Path, pack: &Pack, opts: SyncOptions) -> (SyncReport, usize) {

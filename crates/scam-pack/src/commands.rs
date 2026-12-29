@@ -238,12 +238,104 @@ fn describe(entry: &IndexPack) -> String {
     )
 }
 
+struct Prepared {
+    _dir: tempfile::TempDir,
+    bundles: Vec<scam_core::model::Bundle>,
+    objects: HashMap<String, (PathBuf, u64)>,
+}
+
+fn prepare(local: &Local) -> Result<Prepared> {
+    use std::io::Write;
+    let dir = tempfile::tempdir()?;
+    let paths: HashMap<_, _> = local
+        .scan
+        .files
+        .iter()
+        .map(|f| (f.rel.as_str(), &f.abs))
+        .collect();
+    let mut objects = HashMap::new();
+    let mut groups = BTreeMap::<_, BTreeMap<_, _>>::new();
+    let mut seen = HashSet::new();
+    for f in &local.files {
+        let path = paths[f.path.as_str()];
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if f.size > 256 * 1024 || matches!(ext.as_str(), "jar" | "zip" | "gz" | "rar" | "7z") {
+            objects.insert(f.sha1.clone(), (path.clone(), f.size));
+        }
+    }
+    for f in &local.files {
+        if !objects.contains_key(&f.sha1) && seen.insert(&f.sha1) {
+            groups.entry(&f.group).or_default().insert(&f.sha1, f);
+        }
+    }
+    let mut bundles = Vec::new();
+    for group in groups.into_values() {
+        let mut files = group.into_values().peekable();
+        while files.peek().is_some() {
+            let mut chunk = Vec::new();
+            let mut total = 0;
+            while let Some(f) = files.peek() {
+                if chunk.len() == 1024 || total + f.size > 16 * 1024 * 1024 {
+                    break;
+                }
+                total += f.size;
+                chunk.push(files.next().unwrap());
+            }
+            if chunk.len() == 1 {
+                let f = chunk[0];
+                objects.insert(f.sha1.clone(), (paths[f.path.as_str()].clone(), f.size));
+                continue;
+            }
+            let path = dir.path().join(format!("{}.zip", bundles.len()));
+            let mut writer =
+                zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&path)?));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .last_modified_time(zip::DateTime::default());
+            let mut members = Vec::new();
+            for f in chunk {
+                let bytes = std::fs::read(paths[f.path.as_str()])?;
+                if bytes.len() as u64 != f.size || scam_core::hash::sha1_bytes(&bytes) != f.sha1 {
+                    bail!("файл изменился при упаковке: {}", f.path);
+                }
+                writer.start_file(&f.sha1, opts)?;
+                writer.write_all(&bytes)?;
+                members.push(f.sha1.clone());
+            }
+            writer.finish()?.flush()?;
+            let (sha1, size) = scam_core::hash::sha1_file(&path)?;
+            objects.insert(sha1.clone(), (path, size));
+            bundles.push(scam_core::model::Bundle {
+                object: ObjectRef { sha1, size },
+                members,
+            });
+        }
+    }
+    ui::step(format!(
+        "ZIP: {} архивов, {} уникальных файлов внутри. Всего объектов: {}, {}",
+        bundles.len(),
+        bundles.iter().map(|b| b.members.len()).sum::<usize>(),
+        objects.len(),
+        ui::size(objects.values().map(|(_, s)| *s).sum())
+    ));
+    Ok(Prepared {
+        _dir: dir,
+        bundles,
+        objects,
+    })
+}
+
 // ---------- status ----------
 
 pub async fn status(http: reqwest::Client, config: &Path, beta: bool) -> Result<()> {
     let local = collect(config, Unmatched::Report)?;
     print_groups(&local);
 
+    let prepared = prepare(&local)?;
     let store = public_store(http);
     let index = store.index().await?;
     let entry = index.pack(&local.pack.meta.id);
@@ -253,10 +345,10 @@ pub async fn status(http: reqwest::Client, config: &Path, beta: bool) -> Result<
         None => ui::step("На диске этой сборки ещё нет — будет первая публикация"),
     }
     let Some((base_ch, base)) = baseline(&store, entry, channel).await? else {
-        let total: u64 = local.files.iter().map(|f| f.size).sum();
+        let total: u64 = prepared.objects.values().map(|(_, s)| *s).sum();
         ui::ok(format!(
-            "К загрузке: {} файлов, {}",
-            local.files.len(),
+            "К загрузке не больше {} объектов, {}",
+            prepared.objects.len(),
             ui::size(total)
         ));
         return Ok(());
@@ -267,13 +359,13 @@ pub async fn status(http: reqwest::Client, config: &Path, beta: bool) -> Result<
     ));
     Diff::new(&base.files, &local.files).print();
 
-    let known: HashSet<&str> = base.files.iter().map(|f| f.sha1.as_str()).collect();
-    let mut new_objects: HashMap<&str, u64> = HashMap::new();
-    for f in &local.files {
-        if !known.contains(f.sha1.as_str()) {
-            new_objects.insert(&f.sha1, f.size);
-        }
-    }
+    let known: HashSet<&str> = base.stored_hashes().collect();
+    let new_objects: HashMap<_, _> = prepared
+        .objects
+        .iter()
+        .filter(|(h, _)| !known.contains(h.as_str()))
+        .map(|(h, (_, s))| (h, *s))
+        .collect();
     ui::ok(format!(
         "К загрузке не больше {} файлов, {} (что уже лежит на диске, заливаться не будет)",
         new_objects.len(),
@@ -340,8 +432,14 @@ pub async fn publish(http: reqwest::Client, config: &Path, args: PublishArgs) ->
     let base = baseline(&store, entry, channel).await?;
 
     let groups = scan::manifest_groups(pack, &local.scan);
+    let prepared = prepare(&local)?;
     let mut manifest = BuildManifest {
-        schema: SCHEMA,
+        schema: if prepared.bundles.is_empty() {
+            SCHEMA
+        } else {
+            scam_core::model::BUILD_SCHEMA
+        },
+        bundles: prepared.bundles,
         pack: pack.meta.id.clone(),
         name: pack.meta.name.clone(),
         build: 0,
@@ -366,6 +464,7 @@ pub async fn publish(http: reqwest::Client, config: &Path, args: PublishArgs) ->
         files: local.files.clone(),
     };
 
+    scam_core::remote::validate_manifest(&manifest).map_err(anyhow::Error::msg)?;
     if let Some((base_ch, base)) = &base {
         ui::step(format!(
             "Изменения относительно {} {} (build {}):",
@@ -374,6 +473,7 @@ pub async fn publish(http: reqwest::Client, config: &Path, args: PublishArgs) ->
         Diff::new(&base.files, &manifest.files).print();
         let same = *base_ch == channel
             && base.files == manifest.files
+            && base.bundles == manifest.bundles
             && base.groups == manifest.groups
             && base.minecraft == manifest.minecraft
             && base.loader == manifest.loader
@@ -397,25 +497,9 @@ pub async fn publish(http: reqwest::Client, config: &Path, args: PublishArgs) ->
     }
 
     // Объекты: иконка/фон + файлы, которых нет в уже опубликованных билдах.
-    let mut objects: HashMap<String, (PathBuf, u64)> = HashMap::new();
-    let known: HashSet<&str> = published
-        .iter()
-        .flat_map(|m| m.files.iter().map(|f| f.sha1.as_str()))
-        .collect();
-    let paths_by_rel: HashMap<&str, &PathBuf> = local
-        .scan
-        .files
-        .iter()
-        .map(|f| (f.rel.as_str(), &f.abs))
-        .collect();
-    for f in &manifest.files {
-        if !known.contains(f.sha1.as_str()) {
-            objects.insert(
-                f.sha1.clone(),
-                (paths_by_rel[f.path.as_str()].clone(), f.size),
-            );
-        }
-    }
+    let mut objects = prepared.objects;
+    let known: HashSet<_> = published.iter().flat_map(|m| m.stored_hashes()).collect();
+    objects.retain(|h, _| !known.contains(h.as_str()));
     let mut art = |p: &Option<PathBuf>| -> Result<Option<ObjectRef>> {
         let Some(p) = p else { return Ok(None) };
         let (sha1, size) = scam_core::hash::sha1_file(p)?;
@@ -425,23 +509,8 @@ pub async fn publish(http: reqwest::Client, config: &Path, args: PublishArgs) ->
     let icon = art(&pack.icon)?;
     let background = art(&pack.background)?;
 
-    let candidates: Vec<(String, PathBuf, u64)> =
-        objects.into_iter().map(|(h, (p, s))| (h, p, s)).collect();
-    let bar = ui::count_bar(candidates.len() as u64, "Проверка");
-    let missing: Vec<(String, PathBuf, u64)> = stream::iter(candidates)
-        .map(|(sha1, path, size)| {
-            let publisher = &publisher;
-            let bar = &bar;
-            async move {
-                let exists = publisher.object_exists(&sha1, size).await?;
-                bar.inc(1);
-                anyhow::Ok((!exists).then_some((sha1, path, size)))
-            }
-        })
-        .buffer_unordered(CHECK_PARALLEL)
-        .try_filter_map(|x| async move { Ok(x) })
-        .try_collect()
-        .await?;
+    let bar = ui::count_bar(objects.len() as u64, "Проверка");
+    let missing = publisher.missing_objects(objects, |n| bar.inc(n)).await?;
     bar.finish_and_clear();
 
     if !missing.is_empty() {
@@ -724,7 +793,7 @@ pub async fn gc(
         for b in &builds {
             if pinned.contains(b) || recent.contains(b) {
                 let m = store.build(&p.id, *b).await?;
-                referenced.extend(m.files.into_iter().map(|f| f.sha1));
+                referenced.extend(m.stored_hashes().map(str::to_owned));
             } else {
                 delete_builds.push(paths::build_file(&p.id, *b));
             }
@@ -805,6 +874,74 @@ pub async fn gc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use scam_core::sync::{ObjectSource, SyncOptions, sync};
+    impl ObjectSource for Prepared {
+        async fn fetch(
+            &self,
+            hash: &str,
+            dest: &Path,
+            on_chunk: &(dyn Fn(u64) + Sync),
+        ) -> Result<String> {
+            let (src, size) = &self.objects[hash];
+            std::fs::copy(src, dest)?;
+            on_chunk(*size);
+            Ok(scam_core::hash::sha1_file(dest)?.0)
+        }
+    }
+    #[tokio::test]
+    #[ignore = "requires SCAM_TEST_PACK pointing at a local pack.toml"]
+    async fn local_archive_roundtrip() -> Result<()> {
+        let config = std::env::var("SCAM_TEST_PACK")?;
+        let local = collect(Path::new(&config), Unmatched::Fail)?;
+        let prepared = prepare(&local)?;
+        let pack = &local.pack;
+        let manifest = BuildManifest {
+            schema: scam_core::model::BUILD_SCHEMA,
+            bundles: prepared.bundles.clone(),
+            pack: pack.meta.id.clone(),
+            name: pack.meta.name.clone(),
+            build: 1,
+            version: "test".into(),
+            created: Utc::now(),
+            minecraft: pack.meta.minecraft.clone(),
+            loader: Loader {
+                kind: pack.loader,
+                version: pack.meta.loader_version.clone(),
+            },
+            java: None,
+            memory: Memory::default(),
+            changelog: None,
+            groups: scan::manifest_groups(pack, &local.scan),
+            files: local.files.clone(),
+        };
+        assert_eq!(
+            manifest.stored_hashes().collect::<HashSet<_>>(),
+            prepared.objects.keys().map(String::as_str).collect()
+        );
+        let m: BuildManifest = serde_json::from_slice(&serde_json::to_vec(&manifest)?)?;
+        let temp = tempfile::tempdir()?;
+        let r = sync(temp.path(), &m, &prepared, &SyncOptions::default(), &|_| {}).await?;
+        assert_eq!(r.downloaded, m.files.len());
+        for f in &m.files {
+            assert_eq!(
+                scam_core::hash::sha1_file(&temp.path().join(&f.path))?,
+                (f.sha1.clone(), f.size)
+            );
+        }
+        println!(
+            "Verified {} files from {} objects",
+            r.downloaded,
+            prepared.objects.len()
+        );
+        assert_eq!(
+            sync(temp.path(), &m, &prepared, &SyncOptions::default(), &|_| {})
+                .await?
+                .downloaded,
+            0
+        );
+        Ok(())
+    }
 
     fn fe(path: &str, sha1: &str) -> FileEntry {
         FileEntry {
