@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
 import { moveGameDir, type Settings, type SettingsInfo } from "./api";
+import GameProxySettings from "./GameProxySettings";
 import type { useUpdater } from "./useUpdater";
 
 interface Props {
@@ -75,6 +76,8 @@ export default function SettingsView({ info, error, busy, update, reload, update
           переключатся сами, настройки останутся твоими.
         </p>
       </section>
+
+      <GameProxySettings />
 
       <section className="card">
         <h2>Папка игры</h2>

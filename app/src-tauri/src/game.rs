@@ -375,6 +375,9 @@ async fn run(ctx: &Ctx, req: &PlayRequest) -> anyhow::Result<()> {
         .or(manifest.memory.recommended)
         .unwrap_or(4096)
         .max(512);
+    let mut jvm_args = jvm_args;
+    let input =
+        crate::game_proxy::prepare(app, &game_dir, &mut jvm_args).map_err(anyhow::Error::msg)?;
     let opts = LaunchOptions {
         game_dir: game_dir.clone(),
         player: nick,
@@ -393,7 +396,18 @@ async fn run(ctx: &Ctx, req: &PlayRequest) -> anyhow::Result<()> {
         },
     );
     let started_at = SystemTime::now();
-    let mut child = launch::launch(&ctx.dirs, &prepared, &opts)?;
+    let mut child = launch::launch_with_stdin(&ctx.dirs, &prepared, &opts, input.is_some())?;
+    if let Some(data) = input {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Нет канала для настроек игрового прокси"))?;
+        if stdin.write_all(&data).await.is_err() {
+            let _ = child.kill().await;
+            anyhow::bail!("Не удалось передать настройки прокси Minecraft");
+        }
+    }
     let stdout = child
         .stdout
         .take()

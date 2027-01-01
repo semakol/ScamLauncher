@@ -198,12 +198,22 @@ pub fn command_line(dirs: &GameDirs, p: &Prepared, o: &LaunchOptions) -> Result<
 
 /// Запускает игру. stdout/stderr — в пайпы, читать через [`pump_logs`].
 pub fn launch(dirs: &GameDirs, p: &Prepared, o: &LaunchOptions) -> Result<Child> {
+    launch_with_stdin(dirs, p, o, false)
+}
+
+/// A pipe is only needed when the Minecraft proxy receives its settings at startup.
+pub fn launch_with_stdin(
+    dirs: &GameDirs,
+    p: &Prepared,
+    o: &LaunchOptions,
+    piped: bool,
+) -> Result<Child> {
     let args = command_line(dirs, p, o)?;
     std::fs::create_dir_all(&o.game_dir)?;
     let mut cmd = Command::new(&p.java);
     cmd.args(&args)
         .current_dir(&o.game_dir)
-        .stdin(Stdio::null())
+        .stdin(if piped { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]

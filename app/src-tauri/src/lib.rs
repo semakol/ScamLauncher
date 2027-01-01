@@ -1,5 +1,6 @@
 mod catalog;
 mod game;
+mod game_proxy;
 mod local;
 mod settings;
 
@@ -398,6 +399,8 @@ pub fn run() {
             open_instance_dir,
             open_game_file,
             get_settings,
+            game_proxy::get_game_proxy,
+            game_proxy::save_game_proxy,
             save_settings,
             move_game_dir,
             total_memory_mb,
