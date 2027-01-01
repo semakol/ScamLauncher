@@ -220,6 +220,7 @@ button.ghost {
 .content {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   min-height: 0;
 }
 .pack-view {
@@ -496,7 +497,6 @@ button.ghost {
   background-position: center;
   border-radius: 12px;
   padding: 120px 16px 16px;
-  margin: 0 -4px;
 }
 
 .md {
@@ -599,4 +599,143 @@ input[type="range"] {
 .warn {
   color: #fbbf24;
   margin: 0;
+}
+
+.pack-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.pack-title-row h1 {
+  margin: 0 0 6px;
+}
+.news-unseen {
+  border-color: #e3b341;
+  box-shadow: 0 0 0 1px #e3b34155, 0 0 18px #e3b34122;
+}
+.new-badge {
+  margin-left: 8px;
+  color: #e3b341;
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.05em;
+}
+button.danger {
+  background: var(--danger);
+  color: #1a0b0b;
+}
+.danger-zone {
+  border-color: #f8717144;
+}
+.field.spaced {
+  margin-top: 14px;
+}
+
+.server-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 10px;
+  font-size: 13px;
+}
+.server-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.server-status.online .server-dot {
+  background: var(--accent);
+  box-shadow: 0 0 8px var(--accent);
+}
+.server-status.offline .server-dot {
+  background: var(--danger);
+}
+.server-address {
+  font-weight: 600;
+}
+.server-motd {
+  flex-basis: 100%;
+  color: var(--muted);
+  white-space: pre-line;
+  font-size: 12px;
+}
+.spaced-toggle {
+  margin-top: 12px;
+}
+.toggle + .toggle {
+  margin-top: 8px;
+}
+.toggle.disabled {
+  opacity: 0.5;
+}
+
+.optional-item {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  cursor: pointer;
+}
+.optional-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Длинные ссылки и пути переносятся, а не растягивают страницу вбок. */
+.md,
+.notes,
+.card,
+.banner-text,
+.server-status {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.packs {
+  overflow-x: hidden;
+}
+
+/* Тонкие малозаметные полосы прокрутки; ярче при наведении. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #ffffff1c transparent;
+}
+*:hover {
+  scrollbar-color: #ffffff38 transparent;
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: #ffffff1c;
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: #ffffff40;
+}
+
+.badge.removed {
+  color: var(--danger);
+  border-color: #f8717166;
+}
+.removed-note {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid #f8717166;
+  border-radius: 8px;
+  background: #f871710f;
+  font-size: 13px;
+  line-height: 1.45;
 }

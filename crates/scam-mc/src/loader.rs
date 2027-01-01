@@ -488,7 +488,8 @@ mod tests {
                 libs
             )
             .unwrap(),
-            "/libs/net/minecraftforge/forge/1.20.1-47.4.0/forge-1.20.1-47.4.0-client.jar"
+            libs.join("net/minecraftforge/forge/1.20.1-47.4.0/forge-1.20.1-47.4.0-client.jar")
+                .to_string_lossy()
         );
         assert_eq!(resolve_arg("--plain", &data, libs).unwrap(), "--plain");
         assert!(resolve_arg("{NOPE}", &data, libs).is_err());
